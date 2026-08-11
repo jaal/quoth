@@ -1,0 +1,9 @@
+# Runtime data — quote buffers and saved screenshots. Never belongs in the repo:
+# it contains whatever you happened to quote, including pasted screenshots.
+tmp/
+*.buffer.json
+img-*.png
+
+__pycache__/
+*.py[cod]
+.DS_Store

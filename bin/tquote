@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Quoth — Discourse-style quote-reply for terminal agent sessions.
+
+One-shot:   select text -> copy -> /q your reply
+Stacked:    select A -> copy -> !q "note on A"
+            select B -> copy -> !q "note on B"
+            /q            <- flushes every pending pair as a single turn
+
+Text and images both work: if the clipboard holds a screenshot instead of text,
+it is saved to disk and the agent is told to read it.
+
+Subcommands:
+  add [comment...]   clean the clipboard, append it (+ comment) to the buffer
+  list               show what is pending
+  clear              discard the buffer
+  drop               discard only the last entry
+  flush              print the composed markdown and empty the buffer
+  doctor             report the detected clipboard backend
+  (default)          flush if the buffer has anything, otherwise quote the clipboard
+"""
+
+from __future__ import annotations  # macOS ships Python 3.9; keeps `X | None` legal
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+MAX_LINES = 120
+MAX_CHARS = 6000
+ECHO_LINES = 8         # how much of a quote to show back in the terminal
+IMAGE_TTL = 7 * 86400  # prune saved screenshots after a week
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# Leading TUI decoration: status bullets, tool-result elbows, box rules, spinners.
+GUTTER = re.compile(r"^[\s ]*[⏺●○╰⎿│┃║├└█✦✻✽✶✷*+↳┌]+[\s ]*")
+RULE = re.compile(r"^[\s─-╿—–_=-]{3,}$")
+# Catches a second quote command chained into the comment. Bare `q` only counts
+# when it carries the `!` prefix, so prose like "the q parameter" is left alone.
+CHAINED = re.compile(r"(^|\s)(!q[aldc]?|q[aldc])(\s|$)")
+
+
+# --- clipboard backends ----------------------------------------------------
+#
+# Each backend exposes read_text() -> str and save_image(path) -> bool.
+# Detection is by platform, then by which helper binary is actually installed.
+
+MACOS_SAVE_IMAGE = """\
+set outFile to POSIX file "{path}"
+try
+\tset imgData to the clipboard as «class PNGf»
+on error
+\treturn "NO-IMAGE"
+end try
+set fh to open for access outFile with write permission
+set eof fh to 0
+write imgData to fh
+close access fh
+return "OK"
+"""
+
+WINDOWS_SAVE_IMAGE = """\
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$img = [System.Windows.Forms.Clipboard]::GetImage()
+if ($img -eq $null) {{ Write-Output "NO-IMAGE"; exit }}
+$img.Save("{path}", [System.Drawing.Imaging.ImageFormat]::Png)
+Write-Output "OK"
+"""
+
+
+def _run(argv: list[str], **kwargs) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(argv, capture_output=True, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class Backend:
+    name = "none"
+    install_hint = ""
+
+    def read_text(self) -> str:
+        return ""
+
+    def save_image(self, path: Path) -> bool:
+        return False
+
+
+class MacBackend(Backend):
+    name = "macOS (pbpaste + osascript)"
+
+    def read_text(self) -> str:
+        result = _run(["pbpaste"], text=True)
+        return result.stdout if result and result.returncode == 0 else ""
+
+    def save_image(self, path: Path) -> bool:
+        result = _run(["osascript", "-"], text=True,
+                      input=MACOS_SAVE_IMAGE.format(path=path))
+        return bool(result and "OK" in result.stdout)
+
+
+class WaylandBackend(Backend):
+    name = "Linux/Wayland (wl-paste)"
+    install_hint = "install wl-clipboard (e.g. apt install wl-clipboard)"
+
+    def read_text(self) -> str:
+        result = _run(["wl-paste", "--no-newline"], text=True)
+        return result.stdout if result and result.returncode == 0 else ""
+
+    def save_image(self, path: Path) -> bool:
+        result = _run(["wl-paste", "--type", "image/png"])
+        if not result or result.returncode != 0 or not result.stdout:
+            return False
+        path.write_bytes(result.stdout)
+        return True
+
+
+class XclipBackend(Backend):
+    name = "Linux/X11 (xclip)"
+    install_hint = "install xclip (e.g. apt install xclip)"
+
+    def read_text(self) -> str:
+        result = _run(["xclip", "-selection", "clipboard", "-o"], text=True)
+        return result.stdout if result and result.returncode == 0 else ""
+
+    def save_image(self, path: Path) -> bool:
+        result = _run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"])
+        if not result or result.returncode != 0 or not result.stdout:
+            return False
+        path.write_bytes(result.stdout)
+        return True
+
+
+class WindowsBackend(Backend):
+    name = "Windows (PowerShell)"
+
+    def _ps(self, script: str) -> subprocess.CompletedProcess | None:
+        return _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                    text=True)
+
+    def read_text(self) -> str:
+        result = self._ps("Get-Clipboard -Raw")
+        return result.stdout if result and result.returncode == 0 else ""
+
+    def save_image(self, path: Path) -> bool:
+        result = self._ps(WINDOWS_SAVE_IMAGE.format(path=str(path).replace("\\", "\\\\")))
+        return bool(result and "OK" in result.stdout)
+
+
+def detect_backend() -> Backend:
+    if sys.platform == "darwin":
+        return MacBackend()
+    if sys.platform.startswith("win"):
+        return WindowsBackend()
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        return WaylandBackend()
+    if shutil.which("xclip"):
+        return XclipBackend()
+    if shutil.which("wl-paste"):
+        return WaylandBackend()
+    return Backend()
+
+
+CLIP = detect_backend()
+
+
+# --- storage ---------------------------------------------------------------
+
+def store() -> Path:
+    """One buffer per working directory, so parallel projects don't collide."""
+    key = hashlib.sha1(os.getcwd().encode()).hexdigest()[:12]
+    path = Path.home() / ".claude" / "tmp" / "quotes" / key
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def load() -> list[dict]:
+    path = store() / "buffer.json"
+    if not path.exists():
+        return []
+    try:
+        entries = json.loads(path.read_text())
+        return entries if isinstance(entries, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def save(entries: list[dict]) -> None:
+    (store() / "buffer.json").write_text(json.dumps(entries, ensure_ascii=False, indent=1))
+
+
+def prune_images() -> None:
+    cutoff = time.time() - IMAGE_TTL
+    for old in store().glob("img-*.png"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+
+
+def clipboard_image() -> Path | None:
+    """Write a clipboard screenshot to disk; return its path, or None if not an image."""
+    prune_images()
+    target = store() / f"img-{int(time.time())}-{os.getpid()}.png"
+    if not CLIP.save_image(target):
+        target.unlink(missing_ok=True)
+        return None
+    if not target.exists() or target.stat().st_size == 0:
+        target.unlink(missing_ok=True)
+        return None
+    return target
+
+
+def png_size(path: Path) -> str:
+    """Read width/height straight out of the PNG IHDR chunk."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(24)
+        if header[:8] != b"\x89PNG\r\n\x1a\n":
+            return "?"
+        width, height = struct.unpack(">II", header[16:24])
+        return f"{width}×{height}"
+    except (OSError, struct.error):
+        return "?"
+
+
+# --- text cleanup ----------------------------------------------------------
+
+def clean(raw: str) -> list[str]:
+    lines = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = ANSI.sub("", line).rstrip()
+        if RULE.match(line):
+            continue
+        lines.append(GUTTER.sub("", line, count=1) if GUTTER.match(line) else line)
+
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    indents = [len(l) - len(l.lstrip(" ")) for l in lines if l.strip()]
+    if indents and (shift := min(indents)):
+        lines = [l[shift:] if l.strip() else l for l in lines]
+
+    collapsed = []
+    for line in lines:
+        if not line.strip() and collapsed and not collapsed[-1].strip():
+            continue
+        collapsed.append(line)
+    return collapsed
+
+
+def grab() -> dict:
+    """Return a buffer entry for whatever is on the clipboard. Text wins over image."""
+    if CLIP.name == "none":
+        sys.exit("[quote] no clipboard tool found — install xclip or wl-clipboard, then retry.")
+
+    lines = clean(CLIP.read_text())
+    if not lines:
+        if image := clipboard_image():
+            return {"kind": "image", "quote": str(image), "size": png_size(image), "comment": ""}
+        sys.exit("[quote] clipboard is empty — select the text or screenshot you want to quote and copy it first.")
+
+    dropped = 0
+    if len(lines) > MAX_LINES:
+        dropped, lines = len(lines) - MAX_LINES, lines[:MAX_LINES]
+
+    text = "\n".join(lines)
+    if len(text) > MAX_CHARS:
+        text = text[:MAX_CHARS].rsplit("\n", 1)[0]
+        dropped = dropped or 1
+    if dropped:
+        text += f"\n\n[… {dropped} more line(s) trimmed]"
+    return {"kind": "text", "quote": text, "comment": ""}
+
+
+# --- rendering -------------------------------------------------------------
+
+def blockquote(text: str) -> str:
+    return "\n".join(f"> {l}" if l.strip() else ">" for l in text.split("\n"))
+
+
+def preview(text: str, width: int = 60) -> str:
+    first = next((l for l in text.split("\n") if l.strip()), "")
+    return first[:width] + ("…" if len(first) > width else "")
+
+
+def echo(entry: dict, index: int, total: int) -> None:
+    """Show the quote back in the terminal, the way a forum shows a quote box."""
+    label = f"quote {index}" + (f" · image {entry['size']}" if entry["kind"] == "image" else "")
+    print(f"  ┌ {label}")
+    if entry["kind"] == "image":
+        print(f"  │ {entry['quote']}")
+    else:
+        lines = entry["quote"].split("\n")
+        for line in lines[:ECHO_LINES]:
+            print(f"  │ {line}" if line.strip() else "  │")
+        if len(lines) > ECHO_LINES:
+            print(f"  │ … +{len(lines) - ECHO_LINES} more line(s)")
+    if entry["comment"]:
+        print(f"  ↳ {entry['comment']}")
+    if index == total:  # footer once, under the last quote
+        print(f"  └ {total} pending · !ql list · !qd undo · /q send")
+    else:
+        print("  │")
+
+
+def compose(entries: list[dict]) -> str:
+    parts = []
+    for i, entry in enumerate(entries, 1):
+        head = f"**Quote {i} of {len(entries)}"
+        if entry["kind"] == "image":
+            chunk = f"{head} — image ({entry['size']}):** `{entry['quote']}`\n\n" \
+                    "(Read that file to see the screenshot the user quoted.)"
+        else:
+            chunk = f"{head}:**\n" + blockquote(entry["quote"]) if len(entries) > 1 \
+                else blockquote(entry["quote"])
+        if entry.get("comment"):
+            chunk += f"\n\n{entry['comment']}"
+        parts.append(chunk)
+    return "\n\n---\n\n".join(parts)
+
+
+# --- subcommands -----------------------------------------------------------
+
+def cmd_add(args: list[str]) -> None:
+    comment = " ".join(args).strip()
+    if CHAINED.search(comment):
+        sys.exit(
+            f"[quote] the comment contains another quote command: “{comment}”\n"
+            "[quote] one !q per line, and one quote per copy — re-select, copy, then !q again.\n"
+            "[quote] nothing was added."
+        )
+    entry = grab()
+    entry["comment"] = comment
+    entries = load()
+    if entries and entries[-1]["kind"] == entry["kind"] == "text" and entries[-1]["quote"] == entry["quote"]:
+        sys.exit(f"[quote] that is the same text as quote {len(entries)} — copy a new selection first.")
+    entries.append(entry)
+    save(entries)
+    echo(entry, len(entries), len(entries))
+
+
+def cmd_list() -> None:
+    entries = load()
+    if not entries:
+        print("[quote] nothing pending.")
+        return
+    for i, entry in enumerate(entries, 1):
+        echo(entry, i, len(entries))
+
+
+def cmd_clear() -> None:
+    entries = load()
+    save([])
+    print(f"[quote] discarded {len(entries)} pending quote(s).")
+
+
+def cmd_drop() -> None:
+    entries = load()
+    if not entries:
+        sys.exit("[quote] nothing pending.")
+    removed = entries.pop()
+    save(entries)
+    print(f"[quote] dropped “{preview(removed['quote'])}” — {len(entries)} left.")
+
+
+def cmd_flush() -> None:
+    entries = load()
+    if not entries:
+        print(compose([grab()]))
+        return
+    print(compose(entries))
+    save([])
+
+
+def cmd_doctor() -> None:
+    print(f"quoth {VERSION}")
+    print(f"python  {sys.version.split()[0]}")
+    print(f"platform {sys.platform}")
+    print(f"clipboard {CLIP.name}")
+    if CLIP.name == "none":
+        print("  ✗ no clipboard tool found — install xclip or wl-clipboard")
+    else:
+        text = CLIP.read_text()
+        print(f"  ✓ readable ({len(text)} chars of text on the clipboard right now)")
+    print(f"buffer  {store() / 'buffer.json'}")
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if argv and argv[0] in ("--version", "-V"):
+        print(VERSION)
+        return
+    action = argv[0] if argv else "flush"
+    handlers = {"add": lambda: cmd_add(argv[1:]), "list": cmd_list, "clear": cmd_clear,
+                "drop": cmd_drop, "flush": cmd_flush, "doctor": cmd_doctor}
+    if action not in handlers:
+        sys.exit(f"[quote] unknown subcommand '{action}' — use add | list | clear | drop | flush | doctor")
+    handlers[action]()
+
+
+if __name__ == "__main__":
+    main()

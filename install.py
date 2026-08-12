@@ -24,9 +24,11 @@ MARKER = "<!-- installed by quoth — safe to delete -->"
 WRAPPERS = {"q": "add", "qa": "add", "ql": "list", "qc": "clear", "qd": "drop",
             "qn": "lines", "qs": "slice", "qm": "multi", "qw": "watch"}
 
+# slash command -> (template file, description)
 COMMANDS = {
-    "q": "Quote-reply to selected terminal text or a pasted screenshot (alias of /quote)",
-    "quote": "Reply to text quoted from the terminal, Discourse-style (alias /q)",
+    "q": ("q.md", "Quote-reply to selected terminal text or a pasted screenshot (alias of /quote)"),
+    "quote": ("q.md", "Reply to text quoted from the terminal, Discourse-style (alias /q)"),
+    "qm": ("qm.md", "Comment every captured quote in one line and send them all at once"),
 }
 
 UNIX_WRAPPER = '#!/bin/sh\nexec "{target}" {sub} "$@"\n'
@@ -103,8 +105,8 @@ def install(dry_run: bool = False) -> int:
                 if is_windows() else UNIX_WRAPPER.format(target=target, sub=sub))
         do("install", path, lambda p=path, b=body: (p.write_text(b), make_executable(p)))
 
-    template = (REPO / "commands" / "q.md").read_text()
-    for name, description in COMMANDS.items():
+    for name, (source_name, description) in COMMANDS.items():
+        template = (REPO / "commands" / source_name).read_text()
         path = cmd_dir / f"{name}.md"
         body = (template
                 .replace("__TQUOTE__", str(target))

@@ -11,6 +11,11 @@ it is saved to disk and the agent is told to read it.
 
 Subcommands:
   add [comment...]   clean the clipboard, append it (+ comment) to the buffer
+  watch on|off|status
+                     auto-stash every new copy, so N copies cost no commands
+  multi c1 c2 ...    attach comments, in order, to quotes captured by the watcher
+  lines              print the clipboard with line numbers, ready to slice
+  slice N c N c ...  quote several slices of ONE clipboard, each with a comment
   list               show what is pending
   clear              discard the buffer
   drop               discard only the last entry
@@ -32,7 +37,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 MAX_LINES = 120
 MAX_CHARS = 6000
@@ -183,7 +188,35 @@ def store() -> Path:
     return path
 
 
-def load() -> list[dict]:
+def captures_dir() -> Path:
+    path = store() / "captures"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def ingest_captures() -> int:
+    """Fold anything the watcher captured into the buffer, oldest first.
+
+    The watcher only ever creates files and the foreground only ever consumes
+    them, so the two never write the same file and no locking is needed.
+    """
+    files = sorted(captures_dir().glob("cap-*.json"))
+    if not files:
+        return 0
+    entries = _read_buffer()
+    added = 0
+    for file in files:
+        try:
+            entries.append(json.loads(file.read_text()))
+            added += 1
+        except (json.JSONDecodeError, OSError):
+            pass
+        file.unlink(missing_ok=True)
+    save(entries)
+    return added
+
+
+def _read_buffer() -> list[dict]:
     path = store() / "buffer.json"
     if not path.exists():
         return []
@@ -192,6 +225,11 @@ def load() -> list[dict]:
         return entries if isinstance(entries, list) else []
     except (json.JSONDecodeError, OSError):
         return []
+
+
+def load() -> list[dict]:
+    ingest_captures()
+    return _read_buffer()
 
 
 def save(entries: list[dict]) -> None:
@@ -352,6 +390,185 @@ def cmd_add(args: list[str]) -> None:
     echo(entry, len(entries), len(entries))
 
 
+# --- the watcher -----------------------------------------------------------
+#
+# Four different copies cannot be recovered from one line, because at the moment
+# the line runs the clipboard holds only the last of them. The watcher solves it
+# by capturing each copy when it happens, so the copies cost no commands at all
+# and one later line can comment on all of them.
+
+POLL_SECONDS = 0.4
+IDLE_STOP = 900  # a forgotten watcher exits itself after 15 idle minutes
+
+
+def pid_file() -> Path:
+    return store() / "watch.pid"
+
+
+def watcher_pid() -> int | None:
+    try:
+        pid = int(pid_file().read_text().strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)  # signal 0 just tests for existence
+    except OSError:
+        pid_file().unlink(missing_ok=True)
+        return None
+    return pid
+
+
+def cmd_watch(args: list[str]) -> None:
+    action = (args[0] if args else "status").lower()
+    running = watcher_pid()
+
+    if action in ("on", "start"):
+        if running:
+            print(f"[quote] watcher already running (pid {running}).")
+            return
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_watchloop"],
+            cwd=os.getcwd(), start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        )
+        time.sleep(0.4)
+        pid = watcher_pid()
+        print(f"[quote] watcher on{f' (pid {pid})' if pid else ''} — every copy is now stashed.")
+        print('[quote] copy away, then: !qm "comment" "comment" … and /q')
+        return
+
+    if action in ("off", "stop"):
+        if not running:
+            print("[quote] watcher is not running.")
+            return
+        try:
+            os.kill(running, 15)
+        except OSError:
+            pass
+        pid_file().unlink(missing_ok=True)
+        pending = len(sorted(captures_dir().glob("cap-*.json")))
+        print(f"[quote] watcher off. {pending} capture(s) waiting — !ql to see them.")
+        return
+
+    if action == "status":
+        pending = len(sorted(captures_dir().glob("cap-*.json"))) + len(_read_buffer())
+        print(f"[quote] watcher: {'on (pid %d)' % running if running else 'off'}")
+        print(f"[quote] {pending} quote(s) pending in {os.getcwd()}")
+        return
+
+    sys.exit("[quote] usage: !qw on | off | status")
+
+
+def watch_loop() -> None:
+    """Poll the clipboard and write one capture file per new value."""
+    pid_file().write_text(str(os.getpid()))
+    last = CLIP.read_text()  # whatever is already copied is not ours to take
+    idle_since = time.time()
+    try:
+        while True:
+            time.sleep(POLL_SECONDS)
+            if time.time() - idle_since > IDLE_STOP:
+                break
+            current = CLIP.read_text()
+            if current == last or not current.strip():
+                continue
+            last = current
+            idle_since = time.time()
+            lines = clean(current)
+            if not lines:
+                continue
+            capture = {"kind": "text", "quote": "\n".join(lines[:MAX_LINES]), "comment": ""}
+            path = captures_dir() / f"cap-{time.time():.4f}.json"
+            path.write_text(json.dumps(capture, ensure_ascii=False))
+    finally:
+        pid_file().unlink(missing_ok=True)
+
+
+def cmd_multi(args: list[str]) -> None:
+    """Attach comments, in order, to the quotes the watcher captured."""
+    entries = load()  # folds in anything captured since the last command
+    if not entries:
+        sys.exit("[quote] nothing captured yet — turn the watcher on with !qw on, then copy.")
+    if not args:
+        sys.exit('[quote] usage: !qm "first comment" "second comment" …  (one per captured quote)')
+
+    blank = [i for i, e in enumerate(entries) if not e["comment"]]
+    if len(args) > len(blank):
+        sys.exit(f"[quote] {len(args)} comment(s) given but only {len(blank)} quote(s) "
+                 "are waiting for one — !ql to see them.")
+
+    for index, comment in zip(blank, args):
+        if CHAINED.search(comment):
+            sys.exit(f"[quote] the comment “{comment}” looks like another quote command; nothing changed.")
+        entries[index]["comment"] = comment
+
+    save(entries)
+    for i, entry in enumerate(entries, 1):
+        echo(entry, i, len(entries))
+    if len(args) < len(blank):
+        print(f"  ({len(blank) - len(args)} quote(s) still have no comment)")
+
+
+SELECTOR = re.compile(r"(\d+)(?:-(\d+))?$")
+
+
+def clipboard_lines() -> list[str]:
+    lines = clean(CLIP.read_text())
+    if not lines:
+        sys.exit("[quote] clipboard is empty — copy the passage you want to slice up first.")
+    return lines
+
+
+def cmd_lines() -> None:
+    """Number the clipboard so you can pick the parts worth quoting."""
+    lines = clipboard_lines()
+    width = len(str(len(lines)))
+    for i, line in enumerate(lines, 1):
+        print(f"  {str(i).rjust(width)} │ {line}")
+    print(f"  {'─' * width}─┴ {len(lines)} line(s) · !qs 3 ok 7 \"…\" to quote parts of this")
+
+
+def cmd_slice(args: list[str]) -> None:
+    """Turn one clipboard into several quotes: !qs <selector> <comment> …
+
+    A selector is a line number (`7`) or a range (`3-5`), numbered as `!qn`
+    prints them. Each comment must be a single shell word — quote it if it has
+    spaces. This is the only way to get several quotes out of one copy.
+    """
+    if not args or len(args) % 2:
+        sys.exit(
+            "[quote] usage: !qs <line> <comment> [<line> <comment> …]\n"
+            '[quote] e.g.  !qs 3 ok 7 ok 12 ok 20 "it\'s still in dark mode"\n'
+            "[quote] run !qn first to see the line numbers."
+        )
+
+    lines = clipboard_lines()
+    entries = load()
+    added = 0
+
+    for selector, comment in zip(args[::2], args[1::2]):
+        match = SELECTOR.match(selector)
+        if not match:
+            sys.exit(f"[quote] '{selector}' is not a line number or range — run !qn to see the numbering.")
+        start = int(match.group(1))
+        end = int(match.group(2) or match.group(1))
+        if not 1 <= start <= end <= len(lines):
+            sys.exit(f"[quote] '{selector}' is outside 1-{len(lines)} — run !qn to see the numbering.")
+        if CHAINED.search(comment):
+            sys.exit(f"[quote] the comment “{comment}” looks like another quote command; nothing was added.")
+        entries.append({
+            "kind": "text",
+            "quote": "\n".join(lines[start - 1:end]),
+            "comment": comment,
+        })
+        added += 1
+
+    save(entries)
+    for i, entry in enumerate(entries, 1):
+        echo(entry, i, len(entries))
+    print(f"  ({added} quote(s) sliced out of one clipboard)")
+
+
 def cmd_list() -> None:
     entries = load()
     if not entries:
@@ -405,9 +622,12 @@ def main() -> None:
         return
     action = argv[0] if argv else "flush"
     handlers = {"add": lambda: cmd_add(argv[1:]), "list": cmd_list, "clear": cmd_clear,
-                "drop": cmd_drop, "flush": cmd_flush, "doctor": cmd_doctor}
+                "drop": cmd_drop, "flush": cmd_flush, "doctor": cmd_doctor,
+                "lines": cmd_lines, "slice": lambda: cmd_slice(argv[1:]),
+                "multi": lambda: cmd_multi(argv[1:]),
+                "watch": lambda: cmd_watch(argv[1:]), "_watchloop": watch_loop}
     if action not in handlers:
-        sys.exit(f"[quote] unknown subcommand '{action}' — use add | list | clear | drop | flush | doctor")
+        sys.exit(f"[quote] unknown subcommand '{action}' — use add | watch | multi | lines | slice | list | clear | drop | flush | doctor")
     handlers[action]()
 
 

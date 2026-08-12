@@ -46,10 +46,28 @@ Restart Claude Code afterwards so it picks up the new PATH and slash commands.
 | `!q "comment"` | stash: clipboard + comment onto the pile (`!qa` is a synonym) |
 | `/q` | send: flush every pending quote as one message |
 | `/q your reply` | send, with an overall remark on top |
+| `!qn` | number the clipboard, ready to slice |
+| `!qm 3 "a" 7 "b"` | several quotes out of **one** copy, by line number |
 | `!ql` | list what's pending |
 | `!qd` / `!qc` | drop the last entry / clear the pile |
 
 The prefix carries the meaning: **`!q` stashes, `/q` sends.**
+
+### Several quotes from one copy
+
+Each `!q` reads the clipboard once, so four quotes would normally mean four
+copies. To get several quotes out of a **single** copy, number it and slice it:
+
+```
+select the whole passage · copy
+
+!qn                                      # print it with line numbers
+!qm 1 ok 3 ok 5 ok 7 "still in dark mode"  # four quotes, four comments, one line
+/q
+```
+
+A selector is a line number (`7`) or a range (`3-5`). Each comment is one shell
+word — quote it if it contains spaces.
 
 Stashing is free. `!` is Claude Code's bash mode, which runs a command without
 asking the model anything, so you only spend a turn when you send with `/q`.

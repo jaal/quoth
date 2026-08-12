@@ -21,7 +21,8 @@ REPO = Path(__file__).resolve().parent
 MARKER = "<!-- installed by quoth — safe to delete -->"
 
 # subcommand each short wrapper maps to
-WRAPPERS = {"q": "add", "qa": "add", "ql": "list", "qc": "clear", "qd": "drop"}
+WRAPPERS = {"q": "add", "qa": "add", "ql": "list", "qc": "clear", "qd": "drop",
+            "qn": "lines", "qs": "slice", "qm": "multi", "qw": "watch"}
 
 COMMANDS = {
     "q": "Quote-reply to selected terminal text or a pasted screenshot (alias of /quote)",

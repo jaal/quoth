@@ -86,9 +86,15 @@ def install(dry_run: bool = False) -> int:
     written: list[str] = []
 
     def do(action: str, path: Path, write) -> None:
-        written.append(f"{action} {path}")
+        # Replace whatever is there, symlink included. Writing to a symlink
+        # follows it and silently edits the target instead — which is how an
+        # earlier install ended up modifying files outside the install dir.
+        note = " (replacing a symlink)" if path.is_symlink() else ""
+        written.append(f"{action} {path}{note}")
         if not dry_run:
             path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink() or path.exists():
+                path.unlink()
             write()
 
     source = REPO / "bin" / "tquote"

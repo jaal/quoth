@@ -345,7 +345,18 @@ def cmd_add(args: list[str]) -> None:
     entry = grab()
     entry["comment"] = comment
     entries = load()
-    if entries and entries[-1]["kind"] == entry["kind"] == "text" and entries[-1]["quote"] == entry["quote"]:
+    same = (entries and entries[-1]["kind"] == entry["kind"] == "text"
+            and entries[-1]["quote"] == entry["quote"])
+    if same and not entries[-1]["comment"] and comment:
+        # This copy is already stashed without a comment, so !q is commenting
+        # it rather than quoting the same passage twice.
+        entries[-1]["comment"] = comment
+        save(entries)
+        for i, item in enumerate(entries, 1):
+            echo(item, i, len(entries))
+        print("  (added your comment to the quote already stashed)")
+        return
+    if same:
         sys.exit(f"[quote] that is the same text as quote {len(entries)} — copy a new selection first.")
     entries.append(entry)
     save(entries)

@@ -8,15 +8,13 @@ For [Claude Code](https://claude.com/claude-code). ~300 lines of Python, no
 dependencies.
 
 ```
-select a line · copy
-
-$ !q "is that true for tmux too?"
+$ !q is that true for tmux too
   ┌ quote 1
   │ A terminal sees an undifferentiated byte stream.
-  ↳ is that true for tmux too?
+  ↳ is that true for tmux too
   └ 1 pending · !ql list · !qd undo · /q send
 
-$ !q "this is the part I want"
+$ !q this is the part I want
   ┌ quote 2
   │ OSC 133 gives semantic command blocks
   ↳ this is the part I want
@@ -32,7 +30,7 @@ $ /q
 git clone https://github.com/jaal/quoth && python3 quoth/install.py
 ```
 
-It installs five small commands into `~/.local/bin` and writes the `/q` slash
+It installs a handful of small commands into `~/.local/bin` and writes the `/q` slash
 command into `~/.claude/commands`. It prints exactly what it touched, never
 edits your shell config, and `python3 install.py --uninstall` reverses all of
 it. Use `--dry-run` to see the plan first.
@@ -41,50 +39,74 @@ Restart Claude Code afterwards so it picks up the new PATH and slash commands.
 
 ## Use
 
-| | |
-|---|---|
-| `!q "comment"` | stash: clipboard + comment onto the pile (`!qa` is a synonym) |
-| `/q` | send: flush every pending quote as one message |
-| `/q your reply` | send, with an overall remark on top |
-| `!qn` | number the clipboard, ready to slice |
-| `!qm 3 "a" 7 "b"` | several quotes out of **one** copy, by line number |
-| `!ql` | list what's pending |
-| `!qd` / `!qc` | drop the last entry / clear the pile |
-
-The prefix carries the meaning: **`!q` stashes, `/q` sends.**
-
-### Several quotes from one copy
-
-Each `!q` reads the clipboard once, so four quotes would normally mean four
-copies. To get several quotes out of a **single** copy, number it and slice it:
-
 ```
-select the whole passage · copy
-
-!qn                                      # print it with line numbers
-!qm 1 ok 3 ok 5 ok 7 "still in dark mode"  # four quotes, four comments, one line
+select A → Cmd+C → !q first comment
+select B → Cmd+C → !q second comment
+select C → Cmd+C → !q third comment
 /q
 ```
 
-A selector is a line number (`7`) or a range (`3-5`). Each comment is one shell
-word — quote it if it contains spaces.
+That's the whole tool. `!q` stashes a quote with your comment, `/q` sends them
+all as one message. Stashing is free — `!` is Claude Code's bash mode, which
+runs a command without asking the model anything, so you only spend a turn on
+`/q`.
 
-Stashing is free. `!` is Claude Code's bash mode, which runs a command without
-asking the model anything, so you only spend a turn when you send with `/q`.
-That is the entire reason the buffer exists.
+Three more for when you fumble:
+
+| | |
+|---|---|
+| `!ql` | list what's pending |
+| `!qd` | undo the last one |
+| `!qc` | start over |
+
+**One rule.** Comments don't need quotes — `!q this is about the buffer, not the
+watcher` is fine. But `?`, `*` and `[` are eaten by zsh before quoth runs, so
+`!q does this break?` fails. Quote it, or drop the question mark.
 
 **Screenshots work too.** If the clipboard holds an image rather than text, it
 is saved next to the buffer and the flushed prompt tells the agent to read it.
 
-### Three rules, each enforced by the tool
+## If you need more
 
-1. **Quote the comment.** Claude Code's `!` runs through your shell; zsh errors
-   on unmatched globs, so a bare `!q what is this?` dies on the `?`.
-2. **One `!q` per line.** `!` is the prefix into the shell, not part of the
-   command, so it cannot appear twice. `!q "a" !q "b"` is rejected rather than
-   silently becoming one quote commented `a !q b`.
-3. **One quote per copy.** Quote 2 needs a fresh copy; re-adding an unchanged
-   clipboard is rejected as a duplicate.
+Everything below is optional. The four lines above are the tool.
+
+<details>
+<summary><b>Four or more quotes: let a watcher capture the copies</b></summary>
+
+Above three quotes, arming a clipboard watcher costs fewer submissions than one
+`!q` per line:
+
+```
+!qw on                                         # arm once
+select A · copy   B · copy   C · copy   D · copy    # no typing at all
+/qm ok // ok // ok // it's still in dark mode  # comments AND send, one line
+!qw off
+```
+
+Comments are separated by `//` and never touch the shell, so `?` and
+apostrophes are safe here. The watcher polls every 0.4s, records text only,
+exits after fifteen idle minutes, and **captures everything you copy while
+armed** — so arm it deliberately. `!qw status` says whether it's live.
+
+The crossover is three quotes: below that, `!q` per line is fewer keystrokes
+and less to remember, because you write each comment while looking at the
+passage instead of pairing them from memory afterwards.
+
+</details>
+
+<details>
+<summary><b>Several quotes out of one copy</b></summary>
+
+When the passages all sit inside one block you already copied:
+
+```
+!qn                                        # print the clipboard, numbered
+!qs 1 ok 3 ok 5 ok 7 "still in dark mode"  # four quotes from that one copy
+```
+
+Selectors are line numbers (`7`) or ranges (`3-5`).
+
+</details>
 
 ## Why a terminal needs this
 
